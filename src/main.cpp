@@ -5,11 +5,14 @@ static Preferences preferences;
 
 static HardwareSerial SerialPort(SERIAL_PORT);
 
-static uint8_t crsfBuffer[CRSF_MAX_PACKET_SIZE];
-static size_t crsfIndex = 0;
-static GENERIC_CRC8 crsfCrc(CRSF_CRC_POLY);
+static void onFrame(const uint8_t *data, size_t size);
+static CrsfParser parser(onFrame);
 
-static uint32_t serialBaudrate = DEFAULT_SERIAL_BAUDRATE;
+static BaudDetector detector;
+static uint32_t lastAuto = 0;
+static std::atomic<uint32_t> serialBaudrate{DEFAULT_SERIAL_BAUDRATE};
+static std::atomic<bool> autoBaud{true};
+static std::atomic<uint32_t> requestedBaud{UINT32_MAX};
 static std::string domainName = DEFAULT_DOMAIN_NAME;
 static std::string password = DEFAULT_PASSWORD;
 
@@ -17,7 +20,7 @@ static uint8_t mode = MODE_BLE;
 
 static bool bleDeviceConnected = false;
 static uint16_t bleActiveConnHandle = BLE_HS_CONN_HANDLE_NONE;
-static uint16_t bleCurrentMtu = 23;
+static std::atomic<uint16_t> bleCurrentMtu{23};
 static bool bleMtuWarned = false;
 static bool bleTxSubscribed = false;
 static bool deviceShouldShutdown = true;
@@ -29,7 +32,7 @@ static unsigned long packetCount = 0;
 static AsyncWebServer webServer(DEFAULT_WEB_PORT);
 static AsyncWebSocket ws("/ws");
 static DNSServer dnsServer;
-static volatile uint32_t wsClientId = 0;
+static std::atomic<uint32_t> wsClientId{0};
 
 static NimBLEAdvertising *pAdvertising;
 static NimBLEServer *pServer;
@@ -47,7 +50,6 @@ static NimBLECharacteristic *pCharacteristicMode;
 static NimBLECharacteristic *pCharacteristicUartStatus;
 
 static inline bool isValidMode(const uint8_t m) { return m == MODE_BLE || m == MODE_WEB; }
-static inline bool isValidBaudrate(const uint32_t b) { return b >= SERIAL_BAUDRATE_MIN && b <= SERIAL_BAUDRATE_MAX; }
 
 static bool isValidDomainName(const uint8_t *data, const size_t len) {
     if (len == 0 || len > DOMAIN_NAME_MAX_LENGTH) {
@@ -72,11 +74,38 @@ static inline void requestRestart() {
 
 // UART diagnostics: fed by the CRSF parser, evaluated once per window in loop()
 static volatile uint8_t uartDiagStatus = UART_DIAG_OK;
-static volatile bool pendingDiagReset = false;
 static uint32_t diagBytes = 0;
 static uint32_t diagFrames = 0;
 static uint32_t diagBadWindows = 0;
 static unsigned long diagWindowStart = 0;
+
+static Diagnostics stats;
+static Diagnostics published;
+static portMUX_TYPE snapshotLock = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<uint32_t> uartOverflows{0};
+
+static void publishDiagnostics() {
+    stats.baud = detector.rate();
+    stats.state = detector.state();
+    stats.uartStatus = uartDiagStatus;
+    stats.crcErrors = parser.crcErrors;
+    stats.lengthErrors = parser.lengthErrors;
+    stats.resyncs = parser.resyncs;
+    stats.overflows = uartOverflows.load();
+    stats.mtu = bleCurrentMtu.load();
+    stats.clients = wsClientId.load() ? 1 : 0;
+    stats.freeHeap = ESP.getFreeHeap();
+    portENTER_CRITICAL(&snapshotLock);
+    published = stats;
+    portEXIT_CRITICAL(&snapshotLock);
+}
+
+static Diagnostics snapshot() {
+    portENTER_CRITICAL(&snapshotLock);
+    const Diagnostics copy = published;
+    portEXIT_CRITICAL(&snapshotLock);
+    return copy;
+}
 
 static void sendUartDiagStatus() {
     if (pCharacteristicUartStatus == nullptr) {
@@ -159,6 +188,16 @@ namespace {
         }
     };
 
+    class DiagnosticsCallbacks final : public NimBLECharacteristicCallbacks {
+        void onRead(NimBLECharacteristic *characteristic, NimBLEConnInfo &) override {
+            // NimBLE invokes onRead only for the initial read, leaving the snapshot stable for Read Blob.
+            char data[513];
+            const size_t length = snapshot().json(true, data, sizeof(data));
+            characteristic->setValue(reinterpret_cast<const uint8_t *>(data), length);
+        }
+    };
+    static DiagnosticsCallbacks diagnosticsCallbacks;
+
     class TXCharacteristicCallbacks final : public NimBLECharacteristicCallbacks {
     public:
         void onSubscribe(NimBLECharacteristic *pCharacteristic, NimBLEConnInfo &connInfo, uint16_t subValue) override {
@@ -179,24 +218,20 @@ namespace {
             if (pCharacteristic->getUUID() == pCharacteristicBaudrate->getUUID()) {
                 const auto v = pCharacteristic->getValue();
                 if (v.size() < sizeof(uint32_t)) {
-                    pCharacteristic->setValue(serialBaudrate);
+                    pCharacteristic->setValue(serialBaudrate.load());
                     return;
                 }
 
                 uint32_t newBaudrate;
                 memcpy(&newBaudrate, v.data(), sizeof(uint32_t));
-                if (!isValidBaudrate(newBaudrate)) {
+                if ((!newBaudrate && v.size() != sizeof(uint32_t)) || (newBaudrate && !isValidBaudrate(newBaudrate))) {
                     ESP_LOGW(TAG, "Rejected invalid baudrate: %u", newBaudrate);
-                    pCharacteristic->setValue(serialBaudrate);
+                    pCharacteristic->setValue(serialBaudrate.load());
                     return;
                 }
 
-                serialBaudrate = newBaudrate;
-                preferences.putUInt(PREFERENCES_REC_SERIAL_BAUDRATE, serialBaudrate);
-                SerialPort.updateBaudRate(serialBaudrate);
-                pendingDiagReset = true;
-                pendingFlush = true;
-                ESP_LOGI(TAG, "SerialPort baudrate updated: %d", serialBaudrate);
+                requestedBaud = newBaudrate;
+                if (!newBaudrate) pCharacteristic->setValue(serialBaudrate.load());
             } else if (pCharacteristic->getUUID() == pCharacteristicDomain->getUUID()) {
                 const auto v = pCharacteristic->getValue();
                 if (!isValidDomainName(v.data(), v.size())) {
@@ -234,17 +269,18 @@ namespace {
     static CharacteristicCallbacks chrCallbacks;
 }
 
-static constexpr size_t IMAGE_HEADER_LEN = 14;
-static constexpr uint8_t IMAGE_MAGIC = 0xE9;
+class EspWriter final : public OtaWriter {
+public:
+    bool begin(size_t size) override { return Update.begin(size ? size : UPDATE_SIZE_UNKNOWN); }
+    size_t write(uint8_t *data, size_t length) override { return Update.write(data, length); }
+    bool end(bool unknownSize) override { return Update.end(unknownSize); }
+    void abort() override {
+        if (Update.isRunning()) Update.abort();
+    }
+};
 
-static uint8_t otaHeader[IMAGE_HEADER_LEN];
-static size_t otaHeaderLen = 0;
-static bool otaHeaderChecked = false;
-static String otaRejectReason;
-
-static uint16_t imageChipId(const uint8_t *header) {
-    return (uint16_t)((unsigned)header[12] | ((unsigned)header[13] << 8));
-}
+static EspWriter flashWriter;
+static OtaUpload upload(flashWriter);
 
 static uint16_t deviceChipId() {
     esp_chip_info_t info;
@@ -252,124 +288,47 @@ static uint16_t deviceChipId() {
     return (uint16_t)info.model;
 }
 
-static String chipName(uint16_t chipId) {
-    switch (chipId) {
-        case 0:
-            return "ESP32";
-        case 2:
-            return "ESP32-S2";
-        case 5:
-            return "ESP32-C3";
-        case 9:
-            return "ESP32-S3";
-        case 13:
-            return "ESP32-C6";
-        default:
-            return "unknown chip (id " + String(chipId) + ")";
-    }
-}
-
 static void handleUpdateEnd(AsyncWebServerRequest *request) {
-    if (!otaRejectReason.isEmpty()) {
-        request->send(400, "text/plain", otaRejectReason);
-        otaRejectReason = "";
-    } else if (Update.hasError()) {
-        request->send(502, "text/plain", Update.errorString());
-    } else {
-        AsyncWebServerResponse *response = request->beginResponse(302);
-        response->addHeader("Refresh", "10");
-        response->addHeader("Location", "/");
-        request->send(response);
-        requestRestart();
+    if (request->hasAttribute("otaBusy")) {
+        request->send(409, "text/plain", "Another update is in progress");
+        return;
     }
+    // Multipart sizes may follow the file. Check every declaration before activation.
+    for (size_t i = 0; i < request->params(); ++i) {
+        const auto *param = request->getParam(i);
+        if (param && !param->isFile() && param->name() == "size")
+            upload.verifySize(request, param->value().c_str());
+    }
+    const OtaResult result = upload.finish(request);
+    request->send(result.status, "text/plain", result.message);
+    if (result.status == 200) requestRestart();
 }
 
-static void handleUpdate(AsyncWebServerRequest *request, const String &filename, const size_t index, uint8_t *data, size_t len, const bool final) {
-    size_t fsize = UPDATE_SIZE_UNKNOWN;
-    if (request->hasArg("size")) {
-        const long s = request->arg("size").toInt();
-        if (s > 0) {
-            fsize = (size_t)s;
-        }
-    }
-
-    if (!index) {
-        otaHeaderLen = 0;
-        otaHeaderChecked = false;
-        otaRejectReason = "";
-        request->onDisconnect([]() {
-            if (Update.isRunning()) {
-                Update.abort();
-            }
-        });
-        ESP_LOGI(TAG, "Receiving Update: %s, Size: %s", filename.c_str(),
-                 fsize == UPDATE_SIZE_UNKNOWN ? "unknown" : String(fsize).c_str());
-    }
-
-    if (!otaHeaderChecked && otaRejectReason.isEmpty()) {
-        const size_t need = IMAGE_HEADER_LEN - otaHeaderLen;
-        const size_t take = need < len ? need : len;
-        memcpy(otaHeader + otaHeaderLen, data, take);
-        otaHeaderLen += take;
-        data += take;
-        len -= take;
-
-        if (otaHeaderLen == IMAGE_HEADER_LEN) {
-            if (otaHeader[0] != IMAGE_MAGIC) {
-                otaRejectReason = "Not a firmware image (bad magic byte). Upload firmware.bin from the release ZIP.";
-                ESP_LOGW(TAG, "OTA rejected: bad magic byte");
-            } else if (imageChipId(otaHeader) != deviceChipId()) {
-                otaRejectReason = "Image is for " + chipName(imageChipId(otaHeader)) + ", this device is " + chipName(deviceChipId());
-                ESP_LOGW(TAG, "OTA rejected: %s", otaRejectReason.c_str());
-            } else {
-                otaHeaderChecked = true;
-                if (!Update.begin(fsize)) {
-                    ESP_LOGI(TAG, "Error: %s", Update.errorString());
-                    Update.printError(Serial);
-                } else if (Update.write(otaHeader, IMAGE_HEADER_LEN) != IMAGE_HEADER_LEN) {
-                    ESP_LOGI(TAG, "Error: %s", Update.errorString());
-                    Update.printError(Serial);
-                }
-            }
-        }
-    }
-
-    if (otaHeaderChecked && Update.isRunning() && len > 0 && Update.write(data, len) != len) {
-        ESP_LOGI(TAG, "Error: %s", Update.errorString());
-        Update.printError(Serial);
-    }
-
-    if (final) {
-        if (!otaRejectReason.isEmpty()) {
-            return; // handleUpdateEnd sends the 400 response
-        }
-        if (!otaHeaderChecked) {
-            otaRejectReason = "Uploaded file is too small to be a firmware image.";
+static void handleUpdate(AsyncWebServerRequest *request, const String &, size_t index, uint8_t *data,
+                         size_t length, bool final) {
+    if (request->hasAttribute("otaBusy")) return;
+    if (!request->hasAttribute("otaOwner")) {
+        const auto *size = request->getParam("size");
+        if (!size) size = request->getParam("size", true);
+        if (!upload.start(request, deviceChipId(), size ? size->value().c_str() : nullptr)) {
+            request->setAttribute("otaBusy", true);
             return;
         }
-        if (Update.isRunning()) {
-            const bool lenientEnd = (fsize == UPDATE_SIZE_UNKNOWN) && (Update.progress() > 0);
-            if (!Update.end(lenientEnd)) {
-                ESP_LOGI(TAG, "Error: %s", Update.errorString());
-                Update.printError(Serial);
-            }
-        }
+        request->setAttribute("otaOwner", true);
+        request->onDisconnect([request]() { upload.disconnect(request); });
     }
+    upload.chunk(request, index, data, length, final);
 }
 
 static void handleSetSettings(AsyncWebServerRequest *request) {
     if (request->hasArg(PREFERENCES_REC_SERIAL_BAUDRATE)) {
-        const uint32_t newBaudrate = (uint32_t)request->arg(PREFERENCES_REC_SERIAL_BAUDRATE).toInt();
-        if (!isValidBaudrate(newBaudrate)) {
+        const String value = request->arg(PREFERENCES_REC_SERIAL_BAUDRATE);
+        const uint32_t rate = value.toInt();
+        if (value != "auto" && !isValidBaudrate(rate)) {
             request->send(400, "text/plain", "Invalid baudrate");
             return;
         }
-        serialBaudrate = newBaudrate;
-        preferences.putUInt(PREFERENCES_REC_SERIAL_BAUDRATE, serialBaudrate);
-        SerialPort.updateBaudRate(serialBaudrate);
-        pendingDiagReset = true;
-        pendingFlush = true;
-        ESP_LOGI(TAG, "SerialPort baudrate updated: %d", serialBaudrate);
+        requestedBaud = rate;
         request->send(200);
     }
 
@@ -439,7 +398,10 @@ static void onWiFiStationDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
 
 static void initSerial() {
     SerialPort.setRxBufferSize(512);
-    SerialPort.begin(serialBaudrate, SERIAL_8N1, SERIAL_PIN_RX);
+    SerialPort.begin(serialBaudrate.load(), SERIAL_8N1, SERIAL_PIN_RX);
+    SerialPort.onReceiveError([](hardwareSerial_error_t error) {
+        if (error == UART_BUFFER_FULL_ERROR || error == UART_FIFO_OVF_ERROR) ++uartOverflows;
+    });
     ESP_LOGI(TAG, "Serial initialized");
 }
 
@@ -466,7 +428,7 @@ static void initBLE() {
 
     pCharacteristicBaudrate = pServiceConfig->createCharacteristic("FFF1", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE_NR);
     pCharacteristicBaudrate->setCallbacks(&chrCallbacks);
-    pCharacteristicBaudrate->setValue(serialBaudrate);
+    pCharacteristicBaudrate->setValue(serialBaudrate.load());
 
     pCharacteristicDomain = pServiceConfig->createCharacteristic("FFF2", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE_NR);
     pCharacteristicDomain->setCallbacks(&chrCallbacks);
@@ -478,6 +440,8 @@ static void initBLE() {
 
     pCharacteristicUartStatus = pServiceConfig->createCharacteristic("FFF4", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
     sendUartDiagStatus();
+
+    pServiceConfig->createCharacteristic("FFF5", NIMBLE_PROPERTY::READ)->setCallbacks(&diagnosticsCallbacks);
 
     pAdvertising = NimBLEDevice::getAdvertising();
     pAdvertising->addServiceUUID(pServiceExchange->getUUID());
@@ -513,6 +477,17 @@ static void initWiFi() {
 static void initWebServer() {
     webServer.on("/update", HTTP_POST, handleUpdateEnd, handleUpdate);
 
+    webServer.on("/diagnostics", HTTP_GET, [](AsyncWebServerRequest *request) {
+        char json[513];
+        if (!snapshot().json(false, json, sizeof(json))) {
+            request->send(500);
+            return;
+        }
+        auto *response = request->beginResponse(200, "application/json", json);
+        response->addHeader("Cache-Control", "no-store");
+        request->send(response);
+    });
+
     webServer.on("/settings", HTTP_POST, handleSetSettings);
 
     webServer.on("/settings", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -524,8 +499,9 @@ static void initWebServer() {
         response += "\"chip_id\": " + String((unsigned)deviceChipId()) + ", ";
 
         response += "\"" + String(PREFERENCES_REC_DOMAIN_NAME) + "\": \"" + domainName.c_str() + "\", ";
-        response += "\"" + String(PREFERENCES_REC_SERIAL_BAUDRATE) + "\": \"" + String(serialBaudrate) + "\", ";
+        response += "\"" + String(PREFERENCES_REC_SERIAL_BAUDRATE) + "\": \"" + String(serialBaudrate.load()) + "\", ";
         response += "\"" + String(PREFERENCES_REC_MODE) + "\": \"" + String(mode) + "\", ";
+        response += autoBaud.load() ? "\"auto_baud\": true, " : "\"auto_baud\": false, ";
         response += "\"uart_status\": " + String((unsigned)uartDiagStatus);
 
         response += "}";
@@ -557,14 +533,12 @@ static void initWebServer() {
 static void initPreferences() {
     preferences.begin(PREFERENCES_NAME, false);
 
-    if (preferences.isKey(PREFERENCES_REC_SERIAL_BAUDRATE)) {
-        const uint32_t storedBaudrate = preferences.getUInt(PREFERENCES_REC_SERIAL_BAUDRATE);
-        if (isValidBaudrate(storedBaudrate)) {
-            serialBaudrate = storedBaudrate;
-        } else {
-            preferences.remove(PREFERENCES_REC_SERIAL_BAUDRATE);
-        }
-    }
+    const uint32_t stored = preferences.getUInt(PREFERENCES_REC_SERIAL_BAUDRATE, 0);
+    const uint32_t manual = savedManualRate(stored, preferences.getBool(PREFERENCES_AUTO, false));
+    lastAuto = preferences.getUInt(PREFERENCES_LAST_AUTO, 0);
+    detector.configure(manual, lastAuto);
+    autoBaud = !manual;
+    serialBaudrate = detector.rate();
 
     if (!preferences.isKey(PREFERENCES_REC_DOMAIN_NAME)) {
         preferences.putBytes(PREFERENCES_REC_DOMAIN_NAME, domainName.c_str(), domainName.length());
@@ -593,17 +567,13 @@ static void initPreferences() {
     ESP_LOGI(TAG, "Preferences initialized");
 }
 
-static void sendBleData(const uint8_t *data, size_t size) {
-    if (!bleTxSubscribed) {
-        return;
-    }
-
-    if (size > bleCurrentMtu - 3) {
+static bool sendBleData(const uint8_t *data, size_t size) {
+    if (size + 3 > bleCurrentMtu.load()) {
         if (!bleMtuWarned) {
             bleMtuWarned = true;
             ESP_LOGW(TAG, "Frame of %u bytes exceeds negotiated MTU %u, dropping long frames this connection", (unsigned)size, (unsigned)bleCurrentMtu);
         }
-        return;
+        return false;
     }
 
     const bool ok = (bleActiveConnHandle != BLE_HS_CONN_HANDLE_NONE)
@@ -612,69 +582,31 @@ static void sendBleData(const uint8_t *data, size_t size) {
     if (!ok) {
         ESP_LOGW(TAG, "Failed to ble notify");
     }
+    return ok;
 }
 
-static void sendWSData(const uint8_t *data, const size_t size) {
-    if (ws.availableForWrite(wsClientId)) {
-        ws.binaryAll(data, size);
-    }
-}
-
-static void sendData(const uint8_t *data, const size_t size) {
-    if (bleDeviceConnected) {
-        sendBleData(data, size);
-    } else if (wsClientId != 0) {
-        sendWSData(data, size);
+static void sendData(const uint8_t *data, size_t size, bool telemetry) {
+    const uint32_t id = wsClientId.load();
+    if (bleDeviceConnected && bleTxSubscribed) {
+        stats.recordSend(telemetry, sendBleData(data, size));
+    } else if (id) {
+        stats.recordSend(telemetry, ws.availableForWrite(id) && ws.binary(id, data, size));
     }
 }
 
-static void crsfProcessByte(const uint8_t byte) {
-    if (crsfIndex == 0 &&
-        byte != CRSF_ADDRESS_RADIO &&
-        byte != CRSF_ADDRESS_RX &&
-        byte != CRSF_ADDRESS_TX &&
-        byte != CRSF_SYNC_BYTE
-    ) {
-        return;
-    }
-
-    crsfBuffer[crsfIndex++] = byte;
-    if (crsfIndex < 2) {
-        return;
-    }
-
-    if (crsfIndex == 2) {
-        const uint8_t payloadLength = crsfBuffer[1];
-        if (payloadLength > CRSF_MAX_PAYLOAD_SIZE || payloadLength < CRSF_MIN_PAYLOAD_SIZE) {
-            ESP_LOGI(TAG, "CRSF incorrect packet size skipped length:(%d)", payloadLength);
-            crsfIndex = 0;
-        }
-        return;
-    }
-
-    const uint8_t expectedLength = crsfBuffer[1] + 2;
-    if (crsfIndex != expectedLength) {
-        return;
-    }
-    crsfIndex = 0;
-
-    const uint8_t inCrc = crsfBuffer[expectedLength - 1];
-    const uint8_t crc = crsfCrc.calc(&crsfBuffer[2], expectedLength - 3);
-    if (inCrc != crc) {
-        ESP_LOGI(TAG, "CRSF incorrect packet crc 0x%02x != 0x%02x", inCrc, crc);
-        return;
-    }
-
+static void onFrame(const uint8_t *data, size_t size) {
     diagFrames++;
+    ++stats.valid;
+    detector.frame();
 
-    const uint8_t type = crsfBuffer[2];
+    const uint8_t type = data[2];
     if (type == CRSF_PING_PACKET_ID || type == CRSF_RC_SYNC_PACKET_ID) {
-        ESP_LOGI(TAG, "CRSF ping or sync packet skipped type:(0x%02x) length:(%d)", type, expectedLength);
+        ESP_LOGI(TAG, "CRSF ping or sync packet skipped type:(0x%02x) length:(%d)", type, (unsigned)size);
         return;
     }
 
     packetCount++;
-    sendData(crsfBuffer, expectedLength);
+    sendData(data, size, true);
 }
 
 static void initLog() {
@@ -720,6 +652,7 @@ void setup() {
     initPreferences();
     delay(500);
     initSerial();
+    publishDiagnostics();
 
     if (mode == MODE_WEB) {
         initWiFi();
@@ -735,6 +668,36 @@ void setup() {
     }
 
     startTime = millis();
+}
+
+// UART changes are applied between reads. Never combine frames from different candidates.
+static void updateBaud(uint32_t now) {
+    const uint32_t request = requestedBaud.exchange(UINT32_MAX);
+    if (request != UINT32_MAX) {
+        detector.configure(request, lastAuto);
+        autoBaud = !request;
+
+        if (request && preferences.getUInt(PREFERENCES_REC_SERIAL_BAUDRATE, 0) != request) {
+            preferences.putUInt(PREFERENCES_REC_SERIAL_BAUDRATE, request);
+        }
+
+        if (preferences.getBool(PREFERENCES_AUTO, false) != !request) {
+            preferences.putBool(PREFERENCES_AUTO, !request);
+        }
+    } else {
+        detector.tick(now);
+    }
+    const uint32_t rate = detector.rate();
+    if (detector.state() == BaudState::Locked && lastAuto != rate) {
+        lastAuto = rate;
+        preferences.putUInt(PREFERENCES_LAST_AUTO, rate);
+    }
+    if (request == UINT32_MAX && rate == serialBaudrate.load()) return;
+    if (rate != serialBaudrate.load()) SerialPort.updateBaudRate(rate);
+    serialBaudrate = rate;
+    if (pCharacteristicBaudrate) pCharacteristicBaudrate->setValue(rate);
+    pendingFlush = true;
+    uartDiagReset();
 }
 
 void loop() {
@@ -788,36 +751,40 @@ void loop() {
     }
 #endif
 
-    if (pendingDiagReset) {
-        pendingDiagReset = false;
-        uartDiagReset();
-    }
+    updateBaud(millis());
     uartDiagEvaluate();
 
     if (pendingFlush) {
         pendingFlush = false;
-        while (SerialPort.available()) {
-            SerialPort.read();
-        }
-        crsfIndex = 0;
+        uart_flush_input(static_cast<uart_port_t>(SERIAL_PORT));
+        parser.reset();
         packetCount = 0;
     }
 
     bool uartIdle = true;
     int available;
-    while ((available = SerialPort.available()) > 0) {
+    // Give timers a chance to run even with a continuously busy UART.
+    size_t budget = 1024;
+    while (budget && (available = SerialPort.available()) > 0) {
         static uint8_t chunk[UART_READ_CHUNK_SIZE];
         const size_t toRead = (size_t)available < sizeof(chunk) ? (size_t)available : sizeof(chunk);
-        const size_t count = SerialPort.read(chunk, toRead);
+        const size_t count = SerialPort.read(chunk, toRead < budget ? toRead : budget);
         if (count == 0) {
             break;
         }
         uartIdle = false;
+        budget -= count;
         diagBytes += count;
+        stats.rxBytes += count;
+        const uint32_t readTime = millis();
+        detector.bytes(readTime);
         for (size_t i = 0; i < count; i++) {
-            crsfProcessByte(chunk[i]);
+            parser.feed(chunk[i], readTime);
         }
     }
+
+    if (!SerialPort.available()) parser.expire(millis(), serialBaudrate.load());
+    if (stats.sample(millis())) publishDiagnostics();
 
     if (!bleDeviceConnected && wsClientId == 0) {
         delay(20);
@@ -829,7 +796,7 @@ void loop() {
         ESP_LOGI(TAG, "Packet count in last period: %d", packetCount);
         nextTimeLinkStats = now + DEFAULT_LINK_STATS_PACKET_PERIOD_MS;
         if (packetCount == 0) {
-            sendData(EMPTY_LINK_STATS_PACKET, EMPTY_LINK_STATS_PACKET_SIZE);
+            sendData(EMPTY_LINK_STATS_PACKET, EMPTY_LINK_STATS_PACKET_SIZE, false);
             ESP_LOGI(TAG, "Sending empty link stats packet");
         }
         packetCount = 0;

@@ -43,7 +43,14 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 .srow:first-child{border-top:0}
 .srow .k{font-size:13px;color:#9a9a9a}
 #telemetry-list .srow .v{font:13px ui-monospace,Menlo,monospace;color:#00ff99;text-align:right;white-space:nowrap}
-#telemetry-list.stale .srow .v{color:#ef5350}
+#telemetry-list .srow.stale .v{color:#ff8181}
+#stale-warning{justify-content:space-between;flex-wrap:wrap}
+#stale-age{font-size:11px;white-space:nowrap}
+[hidden]{display:none!important}
+#diag-list{display:grid;gap:12px}
+#diag-list .mono{font-size:13px}
+@keyframes pulse{50%{opacity:.42}}
+@media(prefers-reduced-motion:no-preference){#stale-msg{animation:pulse 1.8s ease-in-out infinite}}
 .lhd{display:flex;justify-content:space-between;align-items:center;padding:0 2px}
 .lhd .n{font:11px ui-monospace,Menlo,monospace;color:#5c5c5c}
 .btn{padding:11px 0;border:1px solid #333;border-radius:9px;background:none;color:#e8e8e8;font:600 13px system-ui,sans-serif;cursor:pointer;width:100%}
@@ -87,6 +94,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
     </div>
     <div class="tabs">
         <button class="tab active" onclick="showTab('telemetry')">Telemetry</button>
+        <button class="tab" onclick="showTab('diagnostics')">Diagnostics</button>
         <button class="tab" onclick="showTab('settings')">Settings</button>
         <button class="tab" onclick="showTab('update')">Update</button>
     </div>
@@ -94,12 +102,19 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 <main>
 <div id="telemetry" class="tab-content active">
     <div class="lhd"><span class="cap">Sensors</span><span class="n" id="sensor-count">0</span></div>
+    <div class="note err" id="stale-warning" hidden>
+        <b id="stale-msg" role="status"></b><span id="stale-age" class="mono"></span>
+    </div>
     <div class="card list" id="telemetry-card">
         <div class="empty" id="telemetry-empty">Not connected</div>
         <div id="telemetry-list"></div>
     </div>
     <div class="note err" id="uart-status"><span class="dot"></span><span id="uart-msg"></span></div>
     <button class="btn ok" id="ws-btn" onclick="toggleWebSocket()">Connect</button>
+</div>
+<div id="diagnostics" class="tab-content">
+    <div id="diag-warning" class="note err" hidden>Diagnostics unavailable. Readings may be stale.</div>
+    <div id="diag-list"></div>
 </div>
 <div id="settings" class="tab-content">
     <div class="card pad">
@@ -114,6 +129,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
         <div class="flabel">Module connection speed</div>
         <div class="row">
             <select id="serial_baudrate" onchange="showBaudHint()">
+                <option value="auto">Auto</option>
                 <option value="57600">57k</option>
                 <option value="115200">115k</option>
                 <option value="400000">400k</option>
@@ -124,6 +140,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             </select>
             <button class="save" onclick='updateSetting("serial_baudrate")'>Save</button>
         </div>
+        <div class="hint" id="actual-baud"></div>
         <div class="hint" id="baud-hint"></div>
     </div>
     <div class="card pad">
@@ -155,6 +172,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 </main>
 <script>
     let BAUD_HINTS = {
+        auto: 'Wait for telemetry. Save Auto again to restart detection. See Diagnostics for the current speed.',
         '57600': 'EdgeTX versions earlier than 2.10, via Serial AUX (except TX16)',
         '115200': 'EdgeTX versions 2.10 and later, via Serial AUX + all EdgeTX versions with TX16',
         '400000': 'Direct connection to internal ELRS/TBS module',
@@ -187,15 +205,87 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
         try {
             let res = await fetch('/settings');
             let data = await res.json();
+            showActualBaud(data);
             if (data.uart_status !== undefined) setUartStatus(data.uart_status);
         } catch (err) {}
+    }
+    let currentTab = 'telemetry';
+    let diagTimer = null, diagRequest = null;
+    const diagnosticFields = [
+        ['UART', [['Detection','state'], ['Baud rate','baud'], ['Status','uart_status'],
+            ['RX bytes / s','rx_bytes_s'], ['Valid frames / s','valid_frames_s'], ['UART overflows','overflows']]],
+        ['CRSF · Since boot', [['CRC errors','crc_errors'], ['Length errors','length_errors'], ['Resyncs','resyncs']]],
+        ['WebSocket', [['Connected clients','clients'], ['Sent frames / s','sent_frames_s'], ['Dropped frames','dropped']]],
+        ['System', [['Free heap','free_heap'], ['Uptime','uptime_s']]]
+    ];
+    function displayDiagnostics(data) {
+        const list = document.getElementById('diag-list');
+        list.innerHTML = '';
+        for (const [title, fields] of diagnosticFields) {
+            const box = document.createElement('div');
+            box.className = 'card list';
+            const cap = document.createElement('div');
+            cap.className = 'cap';
+            cap.textContent = title;
+            box.appendChild(cap);
+            for (const [label,key] of fields) {
+                let v = data[key];
+                if (key === 'uart_status') v = ['—','OK','No signal','Bad data'][v];
+                if (key === 'free_heap' && v != null) v = Math.round(v / 1024) + ' KB';
+                if (key === 'uptime_s') v = formatTime(v);
+                const row = document.createElement('div');
+                row.className = 'srow';
+                row.innerHTML = '<span class="k"></span><span class="mono"></span>';
+                row.children[0].textContent = label;
+                row.children[1].textContent = v == null ? '—' : v;
+                box.appendChild(row);
+            }
+            list.appendChild(box);
+        }
+    }
+    async function pollDiagnostics() {
+        if (diagRequest) return;
+        const request = new AbortController();
+        diagRequest = request;
+        const timeout = setTimeout(() => request.abort(), 3000);
+        const warning = document.getElementById('diag-warning');
+        try {
+            const res = await fetch('/diagnostics', {cache:'no-store', signal:request.signal});
+            if (!res.ok) throw Error();
+            const data = await res.json();
+            if (request !== diagRequest) return;
+            displayDiagnostics(data);
+            warning.hidden = true;
+        } catch (err) {
+            if (request === diagRequest) warning.hidden = false;
+        } finally {
+            clearTimeout(timeout);
+            if (request === diagRequest) diagRequest = null;
+        }
+    }
+    function syncDiagnostics() {
+        clearInterval(diagTimer);
+        if (diagRequest) diagRequest.abort();
+        diagRequest = null;
+        if (currentTab === 'diagnostics' && !document.hidden) {
+            pollDiagnostics();
+            diagTimer = setInterval(pollDiagnostics, 1000);
+        }
+    }
+    document.addEventListener('visibilitychange', syncDiagnostics);
+    function showActualBaud(data) {
+        if (data.serial_baudrate) document.getElementById('actual-baud').textContent =
+            'Current speed: ' + data.serial_baudrate + ' baud';
     }
     function showTab(tabId) {
         document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
         document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
         document.getElementById(tabId).classList.add('active');
         document.querySelector(`.tab[onclick="showTab('${tabId}')"]`).classList.add('active');
-        document.getElementById('live-pill').classList.toggle('on', tabId === 'telemetry' && socket && socket.readyState === WebSocket.OPEN);
+        currentTab = tabId;
+        updateFreshness();
+        syncDiagnostics();
+        if (tabId === 'settings') refreshUartStatus();
     }
     function showBaudHint() {
         document.getElementById('baud-hint').textContent = BAUD_HINTS[document.getElementById('serial_baudrate').value] || '';
@@ -219,6 +309,8 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             ['domain_name', 'serial_baudrate'].forEach(k => {
                 if (data[k]) document.getElementById(k).value = data[k];
             });
+            if (data.auto_baud) document.getElementById('serial_baudrate').value = 'auto';
+            showActualBaud(data);
             if (data.mode !== undefined && data.mode !== null) setMode(String(data.mode));
             if (data.uart_status !== undefined) setUartStatus(data.uart_status);
             showBaudHint();
@@ -242,6 +334,8 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             } else {
                 setSaveStatus('Saved.', true);
                 if (k === 'serial_baudrate') {
+                    document.getElementById('actual-baud').textContent = '';
+                    setTimeout(refreshUartStatus, 500);
                     setTimeout(refreshUartStatus, 7000);
                 }
             }
@@ -275,8 +369,10 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
         setUpdateReady(!!f);
         setStatus('', true);
     });
+    let uploading = false;
     document.getElementById('upload-form').addEventListener('submit', async e => {
         e.preventDefault();
+        if (uploading) return;
         let prg = document.getElementById('prg');
         let bar = prg.firstElementChild;
         let meta = document.getElementById('prg-meta');
@@ -287,30 +383,31 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             setStatus('Select a firmware.bin file first.', false);
             return;
         }
+        uploading = true;
+        const input = document.getElementById('file');
+        input.disabled = true;
+        const failed = (message, retry = false) => {
+            uploading = false;
+            input.disabled = false;
+            setUpdateReady(retry);
+            setStatus(message, false);
+        };
         updateBtn.disabled = true;
         prg.style.display = 'none';
         meta.style.display = 'none';
         setStatus('', true);
         try {
-            let hdr = new Uint8Array(await file.slice(0, 14).arrayBuffer());
-            if (hdr.length < 14) {
-                setStatus('File is too small to be a firmware image.', false);
-                setUpdateReady(false);
-                return;
-            }
+            let hdr = new Uint8Array(await file.slice(0, 36).arrayBuffer());
+            if (hdr.length < 36) return failed('File is too small to be a firmware image.');
             let imgChip = hdr[12] | (hdr[13] << 8);
-            if (hdr[0] !== 0xE9) {
-                setStatus('Not a firmware image (bad magic byte). Select firmware.bin from the release ZIP.', false);
-                setUpdateReady(false);
-                return;
+            if (hdr[0] !== 0xE9 || new DataView(hdr.buffer).getUint32(32, true) !== 0xabcd5432) {
+                return failed('Select firmware.bin from the release ZIP for this chip.');
             }
             if (device && imgChip !== device.chip_id) {
-                setStatus('This file is for ' + chipName(imgChip) + ', this device is ' + chipName(device.chip_id) + '.', false);
-                setUpdateReady(false);
-                return;
+                return failed('This file is for ' + chipName(imgChip) + ', this device is ' + chipName(device.chip_id) + '.');
             }
         } catch (err) {
-            // local read failed - let the server-side check decide
+            return failed('Could not read the selected file. Please select it again.');
         }
         bar.style.width = '0%';
         pct.textContent = '0%';
@@ -326,28 +423,75 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             }
         };
         req.onload = () => {
-            if (req.status >= 400) {
-                setUpdateReady(true);
-                setStatus('Update failed: ' + (req.responseText || ('HTTP ' + req.status)), false);
-            } else {
+            if (req.status === 200 && req.responseText === 'OK') {
                 setStatus('Update received. Rebooting... reconnect in ~10 seconds.', true);
+            } else {
+                failed('Update failed: ' + (req.status >= 400 && req.responseText || 'No confirmation from device.'), true);
             }
         };
-        req.onerror = () => {
-            setUpdateReady(true);
-            setStatus('Network error during upload.', false);
-        };
-        req.send(new FormData(e.target));
+        req.onerror = req.onabort = req.ontimeout = () => failed('Upload interrupted.', true);
+        const form = new FormData();
+        form.append('update', file);
+        req.send(form);
     });
     let socket = null;
     let staleCount = 0;
     let userClosedWs = false;
     const STALE_THRESHOLD = 2;
+    const readings = new Map();
+    let lastFrame = null, lost = false;
+    function formatTime(s) {
+        return [Math.floor(s/3600), Math.floor(s/60)%60, Math.floor(s)%60]
+            .map(x => String(x).padStart(2,'0')).join(':');
+    }
+    function invalidate(gpsOnly = false) {
+        for (const entry of readings.values()) {
+            if (!gpsOnly || entry.type === 2) entry.invalid = true;
+        }
+        gpsState.lastFixMs = null;
+        if (!gpsOnly) lost = true;
+    }
+    function updateFreshness() {
+        const now = performance.now();
+        const open = socket && socket.readyState === WebSocket.OPEN;
+        if (!lost && lastFrame !== null && now - lastFrame >= 2000) invalidate();
+        let gpsAge = null, oldest = null;
+        for (const entry of readings.values()) {
+            const age = now - entry.at;
+            const limit = entry.type === 2 ? GPS_ODO_MAX_DT_MS : entry.type === 20 ? 1000 : 12000;
+            const stale = entry.invalid || age > limit;
+            entry.row.classList.toggle('stale', stale);
+            if (stale) {
+                oldest = Math.max(oldest, age);
+                if (entry.type === 2) gpsAge = Math.max(gpsAge, age);
+            }
+        }
+        let message = '';
+        if (readings.size) {
+            if (!open) message = 'WebSocket disconnected';
+            else if (lost) message = 'Telemetry lost';
+            else if (gpsAge !== null) message = 'GPS data lost';
+            else if (oldest !== null) message = 'Stale readings';
+        }
+        const pill = document.getElementById('live-pill');
+        pill.classList.toggle('on', currentTab === 'telemetry' && lastFrame !== null && open && !lost);
+        const alert = document.getElementById('stale-warning');
+        alert.hidden = !message;
+        if (message) {
+            document.getElementById('stale-msg').textContent = message;
+            const age = lost ? now - lastFrame : (gpsAge === null ? oldest : gpsAge);
+            document.getElementById('stale-age').textContent = 'Last update ' + formatTime(age/1000) + ' ago';
+        }
+    }
+    setInterval(updateFreshness, 250);
     function resetTelemetry() {
-        gpsState = { home: null, traveledM: 0, lastFixMs: 0 };
+        gpsState = { home: null, traveledM: 0, lastFixMs: null, lastSpeed: 0 };
         let list = document.getElementById('telemetry-list');
         list.innerHTML = '';
-        list.classList.remove('stale');
+        readings.clear();
+        lastFrame = null;
+        lost = false;
+        updateFreshness();
         staleCount = 0;
         document.getElementById('sensor-count').textContent = '0';
         setUartStatus(0);
@@ -371,7 +515,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             socket.onopen = () => {
                 btn.textContent = "Disconnect";
                 btn.className = 'btn danger';
-                pill.classList.add('on');
+                updateFreshness();
                 userClosedWs = false;
                 refreshUartStatus();
                 updateTelemetryEmpty();
@@ -383,7 +527,8 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
                 if (userClosedWs) {
                     resetTelemetry();
                 } else if (document.getElementById('telemetry-list').children.length) {
-                    document.getElementById('telemetry-list').classList.add('stale');
+                    invalidate();
+                    updateFreshness();
                 }
                 userClosedWs = false;
                 updateTelemetryEmpty();
@@ -393,16 +538,22 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
                     let bytes = new Uint8Array(e.data);
                     if (bytesEquals(bytes, EMPTY_LINK_STATS)) {
                         if (++staleCount >= STALE_THRESHOLD) {
-                            document.getElementById('telemetry-list').classList.add('stale');
+                            invalidate();
+                            updateFreshness();
                         }
                         return;
                     }
                     staleCount = 0;
-                    document.getElementById('telemetry-list').classList.remove('stale');
+                    const now = performance.now();
+                    if (lastFrame !== null && now - lastFrame >= 2000) invalidate();
+                    const refresh = lost || lastFrame === null || !document.getElementById('stale-warning').hidden;
+                    lastFrame = now;
+                    lost = false;
                     if (document.getElementById('uart-status').classList.contains('show')) {
                         setUartStatus(1);
                     }
                     processCRSFData(bytes);
+                    if (refresh) updateFreshness();
                 }
             };
         }
@@ -461,8 +612,8 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
         return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
     }
     const GPS_HOME_MIN_SATS = 6;
-    const GPS_ODO_MAX_DT_MS = 2000;
-    let gpsState = { home: null, traveledM: 0, lastFixMs: 0 };
+    const GPS_ODO_MAX_DT_MS = 15000;
+    let gpsState = { home: null, traveledM: 0, lastFixMs: null, lastSpeed: 0 };
     function fmtDistance(m) {
         return m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(2) + ' km';
     }
@@ -470,6 +621,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
         let packetType = bytes[2];
         let payload = bytes.slice(3, -1);
         let dataView = new DataView(payload.buffer);
+        const addRow = (name, value) => updateRow(name, value, packetType);
         switch (packetType) {
             case 0x08:
                 let voltage = (payload[0] << 8 | payload[1]) / 10;
@@ -486,26 +638,31 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
                 let heading = (payload[10] << 8 | payload[11]) / 100;
                 let altitudeGPS = (payload[12] << 8 | payload[13]) - 1000;
                 let satellite = payload[14];
-                let hasFix = latitude != 0.0 && longitude != 0.0;
+                const hasFix = satellite > 0 && (latitude !== 0 || longitude !== 0) &&
+                    Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
                 if (hasFix) {
                     addRow("Latitude", latitude.toFixed(6));
                     addRow("Longitude", longitude.toFixed(6));
                     if (gpsState.home === null && satellite >= GPS_HOME_MIN_SATS) {
                         gpsState.home = { lat: latitude, lon: longitude };
                     }
-                    let now = Date.now();
-                    if (gpsState.lastFixMs && now > gpsState.lastFixMs && now - gpsState.lastFixMs <= GPS_ODO_MAX_DT_MS) {
-                        gpsState.traveledM += speed / 3.6 * (now - gpsState.lastFixMs) / 1000;
+                    const now = performance.now();
+                    if (gpsState.lastFixMs !== null && now > gpsState.lastFixMs && now - gpsState.lastFixMs <= GPS_ODO_MAX_DT_MS) {
+                        gpsState.traveledM += (speed + gpsState.lastSpeed) / 7.2 * (now - gpsState.lastFixMs) / 1000;
                     }
                     gpsState.lastFixMs = now;
+                    gpsState.lastSpeed = speed;
                     if (gpsState.home !== null) {
                         addRow("Distance to home", fmtDistance(haversineM(gpsState.home.lat, gpsState.home.lon, latitude, longitude)));
                     }
                     addRow("Traveled", fmtDistance(gpsState.traveledM));
                     addRow("Heading", heading.toFixed(0) + "\u00b0");
+                    addRow("Speed", speed + " km/h");
+                    addRow("Altitude GPS", altitudeGPS + " m");
+                } else {
+                    invalidate(true);
+                    updateFreshness();
                 }
-                addRow("Speed", speed + " km/h");
-                addRow("Altitude GPS", altitudeGPS + " m");
                 addRow("Satellites", satellite);
                 break;
             case 0x14:
@@ -542,22 +699,25 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
                 break;
         }
     }
-    function addRow(sensorName, value) {
-        let list = document.getElementById('telemetry-list');
-        let existingRow = list.querySelector(`div[data-sensor="${sensorName}"]`);
-        if (existingRow) {
-            existingRow.children[1].textContent = value;
-        } else {
-            let row = document.createElement("div");
+    function updateRow(sensorName, value, type) {
+        let entry = readings.get(sensorName);
+        if (!entry) {
+            const row = document.createElement('div');
             row.className = 'srow';
-            row.setAttribute("data-sensor", sensorName);
-            row.innerHTML = `<span class="k"></span><span class="v"></span>`;
+            row.setAttribute('data-sensor', sensorName);
+            row.innerHTML = '<span class="k"></span><span class="v"></span>';
             row.children[0].textContent = sensorName;
-            row.children[1].textContent = value;
-            list.appendChild(row);
+            document.getElementById('telemetry-list').appendChild(row);
+            entry = {row};
+            readings.set(sensorName, entry);
             document.getElementById('telemetry-empty').style.display = 'none';
-            document.getElementById('sensor-count').textContent = list.children.length;
+            document.getElementById('sensor-count').textContent = readings.size;
         }
+        entry.at = performance.now();
+        entry.type = type;
+        entry.invalid = false;
+        entry.row.classList.remove('stale');
+        entry.row.children[1].textContent = value;
     }
 </script>
 </body>

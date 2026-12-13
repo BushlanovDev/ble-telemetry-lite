@@ -104,6 +104,61 @@ esptool --chip esp32c3 erase_flash
 
 Flashing `merged.bin` (or erasing the flash) resets device settings (mode, baudrate, name) to factory defaults - this is normal when flashing for the first time.
 
+## UART speed and diagnostics
+
+**Auto** waits for input at 115200 on a new device. An upgrade preserves an existing manual setting. Select **Settings → Auto → Save** or use `baud auto` over BLE.
+
+```sh
+python -m pip install bleak
+python tools/ble_config.py baud auto
+python tools/ble_config.py baud 115200
+python tools/ble_config.py diagnostics
+python tools/ble_config.py mode web
+```
+
+Auto tries the last confirmed rate first, then 115200, 57600, 400000, 921600, 1870000, 3750000 and 5250000 once each per pass. Three CRC-valid frames within two seconds lock the rate until reboot or a settings change. 5250000 exceeds the SDK's stated maximum. Verify it on your board.
+
+| State | Behavior |
+|---|---|
+| WAITING | No cycling without bytes. The sleep timer still applies. |
+| DETECTING | Checking rates. Two seconds of silence return the device to WAITING. |
+| LOCKED | Rate saved. Signal loss does not start another search. |
+| FAILED | Two unsuccessful passes. Wait for two seconds of silence followed by new bytes, or select Auto again. |
+| MANUAL | Fixed rate. |
+
+If a mismatched rate yields no UART bytes, select the speed manually. NVS keys `auto_baud`, `last_auto` and `serial_baudrate` store the mode, last confirmed automatic rate and manual speed. Probe rates are never persisted.
+
+In Wi-Fi mode, **Diagnostics** reads `GET /diagnostics` once per second while visible. In BLE mode use `diagnostics` or a long GATT read of FFF5 in service FFF1. Reading characteristic FFF1 returns the actual speed as a little-endian uint32. Write zero for Auto. HTTP accepts `POST /settings?serial_baudrate=auto` or a number. The `auto_baud` flag in `GET /settings` identifies the selected mode.
+
+| JSON fields | Meaning |
+|---|---|
+| version, state, baud, uart_status | Format version 1, detection state, baud rate, UART status (1 OK, 2 no input, 3 bad data) |
+| rx_bytes_s, valid_frames_s | Bytes and CRC-valid frames per second, including filtered frames |
+| crc_errors, length_errors, resyncs, overflows | CRC and length errors, successful resyncs, UART FIFO or buffer overflow events since boot |
+| clients, sent_frames_s | Wi-Fi only. WebSocket connections and frames queued per second |
+| mtu, notifications_s | BLE only. MTU in bytes and successful telemetry notifications per second |
+| dropped, free_heap, uptime_s | Failed sends since boot, free heap bytes and uptime in seconds |
+
+Send statistics exclude idle frames. Queue acceptance does not confirm delivery.
+
+In **Telemetry**, stale values turn red. Only the warning pulses. Loss of GPS retains the last valid coordinates. Distance integrates average speed over intervals up to 15 seconds and skips link outages. **Disconnect** or a page reload clears the readings.
+
+## Developer checks
+
+Run from the repository root with Python 3.10+, g++ with C++11 support, Node.js 22 and PlatformIO.
+
+```sh
+python tests/run.py
+python -m unittest discover -s tests
+node --test tests/web.test.js
+pio run -e esp32c3supermini -e esp32s3supermini -j 2
+python tests/check_images.py
+```
+
+The final step checks the application and bootloader headers for both targets and compares the embedded gzip page with its source. GitHub Actions runs the checks on pushes and pull requests.
+
+On hardware, boot without a model, start telemetry later (use `tools/crsf_mock` on a second ESP32), interrupt and restore the stream, and read FFF5 at MTU 23 and 67. In Wi-Fi mode verify the last position persists, select an incompatible image, interrupt an upload and retry with the correct firmware.bin.
+
 ## License
 
 This repository's source code is available under the [MIT License](LICENSE).

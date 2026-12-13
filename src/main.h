@@ -13,7 +13,12 @@
 #include <DNSServer.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
-#include "crc.h"
+#include <driver/uart.h>
+#include <atomic>
+#include "crsf.h"
+#include "baud.h"
+#include "diagnostics.h"
+#include "ota.h"
 
 // Logging
 // #define MAIN_DEBUG
@@ -38,6 +43,8 @@
 #define PREFERENCES_NAME "skydevices"
 #define PREFERENCES_REC_DOMAIN_NAME "domain_name"
 #define PREFERENCES_REC_SERIAL_BAUDRATE "serial_baudrate"
+#define PREFERENCES_AUTO "auto_baud"
+#define PREFERENCES_LAST_AUTO "last_auto"
 #define PREFERENCES_REC_MODE "mode"
 
 // Modes
@@ -49,8 +56,6 @@
 #define MODEL "BLE Telemetry Lite"
 #define FIRMWARE "0.6.0"
 #define DOMAIN_NAME_MAX_LENGTH 20
-#define SERIAL_BAUDRATE_MIN 1200
-#define SERIAL_BAUDRATE_MAX 5250000
 #define BOOT_DEBOUNCE_MS 50
 #define RESTART_DELAY_MS 1500
 #define DNS_PORT 53
@@ -67,21 +72,10 @@
 #define UART_DIAG_BAD_DATA 3
 
 // CRSF Protocol
-#define CRSF_ADDRESS_RADIO 0xEA
-#define CRSF_ADDRESS_RX 0xEC
-#define CRSF_ADDRESS_TX 0xEE
-#define CRSF_SYNC_BYTE 0xC8
-#define CRSF_PING_PACKET_ID 0x28
-#define CRSF_RC_SYNC_PACKET_ID 0x3A
-#define CRSF_MAX_PACKET_SIZE 64
-#define CRSF_MIN_PAYLOAD_SIZE 3
-#define CRSF_MAX_PAYLOAD_SIZE 62
-#define CRSF_CRC_POLY 0xD5
 const uint8_t EMPTY_LINK_STATS_PACKET[] = {0xEA, 0x0C, 0x14, 0x78, 0x78, 0x00, 0xEC, 0x00, 0x07, 0x02, 0x78, 0x00, 0xEC, 0x90};
 #define EMPTY_LINK_STATS_PACKET_SIZE 14
 
 // Default values
-#define DEFAULT_SERIAL_BAUDRATE 115200
 #define DEFAULT_DOMAIN_NAME "BLE Telemetry Lite"
 #define DEFAULT_PASSWORD "12345678"
 #define DEFAULT_BLE_DBM_LOW_PWR 3

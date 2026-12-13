@@ -21,6 +21,8 @@ Examples:
   python tools/ble_config.py scan
   python tools/ble_config.py read
   python tools/ble_config.py baud 420000
+  python tools/ble_config.py baud auto
+  python tools/ble_config.py diagnostics
   python tools/ble_config.py domain "My Device"
   python tools/ble_config.py mode web
   python tools/ble_config.py uart --watch 30
@@ -28,6 +30,7 @@ Examples:
 
 import argparse
 import asyncio
+import json
 import struct
 import sys
 
@@ -47,6 +50,7 @@ UUID_CHAR_FIRMWARE = "00002a26-0000-1000-8000-00805f9b34fb"  # 180A/2A26 — fir
 UUID_CHAR_BAUDRATE = "0000fff1-0000-1000-8000-00805f9b34fb"  # uint32 little-endian
 UUID_CHAR_DOMAIN = "0000fff2-0000-1000-8000-00805f9b34fb"  # ASCII string
 UUID_CHAR_MODE = "0000fff3-0000-1000-8000-00805f9b34fb"  # 0 = BLE, 1 = WEB
+UUID_CHAR_DIAGNOSTICS = "0000fff5-0000-1000-8000-00805f9b34fb"
 UUID_CHAR_UART_STATUS = "0000fff4-0000-1000-8000-00805f9b34fb"  # 1 = OK, 2 = NO SIGNAL, 3 = BAD DATA
 
 BAUDRATE_MIN = 1200  # SERIAL_BAUDRATE_MIN
@@ -194,7 +198,28 @@ async def cmd_uart(client, args):
     return 0
 
 
+async def cmd_diagnostics(client, _args):
+    try:
+        data = json.loads(bytes(await client.read_gatt_char(UUID_CHAR_DIAGNOSTICS)))
+    except (BleakError, OSError):
+        print("Cannot read FFF5. Older firmware has no diagnostics snapshot.", file=sys.stderr)
+        return 1
+    except ValueError:
+        print("Invalid JSON in FFF5.", file=sys.stderr)
+        return 1
+    if not isinstance(data, dict) or data.get("version") != 1:
+        print("Unsupported FFF5 format.", file=sys.stderr)
+        return 1
+    for key, value in data.items():
+        print(f"{key:18} {value}")
+    return 0
+
+
 async def cmd_baud(client, args):
+    if args.value == "auto":
+        await client.write_gatt_char(UUID_CHAR_BAUDRATE, bytes(4), response=False)
+        print("Auto requested. Check detection state with diagnostics.")
+        return 0
     if not BAUDRATE_MIN <= args.value <= BAUDRATE_MAX:
         print(f"Baudrate must be within {BAUDRATE_MIN}..{BAUDRATE_MAX}", file=sys.stderr)
         return 1
@@ -252,8 +277,12 @@ def build_parser():
                    help="follow status notifications for SECONDS seconds (default: %(default)s)")
     p.set_defaults(func=cmd_uart)
 
+    p = sub.add_parser("diagnostics", help="read the BLE diagnostics snapshot")
+    p.set_defaults(func=cmd_diagnostics)
+
     p = sub.add_parser("baud", help="change the UART baudrate")
-    p.add_argument("value", type=int, metavar="BAUD", help=f"baud rate, {BAUDRATE_MIN}..{BAUDRATE_MAX}")
+    p.add_argument("value", type=lambda s: s if s == "auto" else int(s),
+                   metavar="BAUD", help=f"auto or baud rate, {BAUDRATE_MIN}..{BAUDRATE_MAX}")
     p.set_defaults(func=cmd_baud)
 
     p = sub.add_parser("domain", help="change the device name (BLE name and access-point SSID)")
