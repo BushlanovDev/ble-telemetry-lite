@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -171,23 +172,40 @@ static void testDiagnostics() {
     d.mtu = 67;
     d.clients = 1;
     char data[513];
-    auto length = d.json(true, data, sizeof(data));
+    d.json(true, data, sizeof(data));
+    assert(std::string(data).find("\"chip_temp_c\":null") != std::string::npos);
+    d.temperatureC = 68.2f;
+    const Diagnostics snapshot = d;
+    auto length = snapshot.json(true, data, sizeof(data));
     const std::string first(data);
     assert(length == first.size() && first.find("\"mtu\":67") != std::string::npos);
     assert(first.find("clients") == std::string::npos);
+    assert(first.find("\"chip_temp_c\":68.2") != std::string::npos);
     assert(d.sample(2250) && d.framesPerSec == 0 && d.dropped == 2);
+    d.temperatureC = NAN;
+    snapshot.json(true, data, sizeof(data));
     assert(first == data);
-    d.json(false, data, sizeof(data));
+    snapshot.json(false, data, sizeof(data));
+    assert(std::string(data).find("\"chip_temp_c\":68.2") != std::string::npos);
+    assert(std::string(data).find("\"chip\":") == std::string::npos);
     assert(std::string(data).find("\"clients\":1") != std::string::npos);
     assert(std::string(data).find("mtu") == std::string::npos);
+    d.json(false, data, sizeof(data));
+    assert(std::string(data).find("\"chip_temp_c\":null") != std::string::npos);
     d.crcErrors = d.lengthErrors = d.resyncs = d.overflows = d.freeHeap = d.dropped = UINT32_MAX;
     d.bytesPerSec = d.framesPerSec = d.sentPerSec = UINT32_MAX;
     d.sample(0xffffff00);
     assert(d.sample(1000) && d.uptimeMs > UINT32_MAX);
     d.bytesPerSec = d.framesPerSec = d.sentPerSec = UINT32_MAX;
+    d.uptimeMs = UINT64_MAX;
+    d.mtu = UINT16_MAX;
+    d.baud = UINT32_MAX;
+    d.temperatureC = 125.0f;
     length = d.json(true, data, sizeof(data));
     assert(length > 0 && length <= 512 && data[length - 1] == '}');
     assert(d.json(true, data, 20) == 0);
+    length = d.json(false, data, sizeof(data));
+    assert(length > 0 && length <= 512 && data[length - 1] == '}');
 }
 
 struct Flash : OtaWriter {

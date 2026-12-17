@@ -176,6 +176,18 @@ test('two fillers, stalled socket or disconnect keep stale rows after link stats
     }
 });
 
+test('System shows chip temperature without duplicating the model', () => {
+    const p = page();
+    function system(temp) {
+        p.ctx.displayDiagnostics({chip_temp_c: temp, uptime_s: 120});
+        const card = p.get('diag-list').children.find(box => box.children[0].textContent === 'System');
+        return Object.fromEntries(card.children.slice(1).map(row => row.children.map(el => el.textContent)));
+    }
+    assert.ok(!('Chip model' in system(42)));
+    assert.equal(system(42)['Chip temperature'], '42.0 °C');
+    assert.equal(system(null)['Chip temperature'], '—');
+});
+
 test('poll diagnostics only on the visible tab', async () => {
     const p = page();
     p.ctx.showTab('diagnostics');

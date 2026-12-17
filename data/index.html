@@ -216,7 +216,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             ['RX bytes / s','rx_bytes_s'], ['Valid frames / s','valid_frames_s'], ['UART overflows','overflows']]],
         ['CRSF · Since boot', [['CRC errors','crc_errors'], ['Length errors','length_errors'], ['Resyncs','resyncs']]],
         ['WebSocket', [['Connected clients','clients'], ['Sent frames / s','sent_frames_s'], ['Dropped frames','dropped']]],
-        ['System', [['Free heap','free_heap'], ['Uptime','uptime_s']]]
+        ['System', [['Chip temperature','chip_temp_c'], ['Free heap','free_heap'], ['Uptime','uptime_s']]]
     ];
     function displayDiagnostics(data) {
         const list = document.getElementById('diag-list');
@@ -230,6 +230,7 @@ select{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
             box.appendChild(cap);
             for (const [label,key] of fields) {
                 let v = data[key];
+                if (key === 'chip_temp_c' && v != null) v = v.toFixed(1) + ' °C';
                 if (key === 'uart_status') v = ['—','OK','No signal','Bad data'][v];
                 if (key === 'free_heap' && v != null) v = Math.round(v / 1024) + ' KB';
                 if (key === 'uptime_s') v = formatTime(v);

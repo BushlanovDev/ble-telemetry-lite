@@ -95,6 +95,7 @@ static void publishDiagnostics() {
     stats.mtu = bleCurrentMtu.load();
     stats.clients = wsClientId.load() ? 1 : 0;
     stats.freeHeap = ESP.getFreeHeap();
+    stats.temperatureC = temperatureRead();
     portENTER_CRITICAL(&snapshotLock);
     published = stats;
     portEXIT_CRITICAL(&snapshotLock);
